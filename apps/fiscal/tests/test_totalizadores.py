@@ -63,3 +63,50 @@ def test_fiscal_totals_respect_operator_and_eligible_sale_filter(api_client, aut
     assert Decimal(response.data['pendentes']['valor']) == Decimal('12.00')
     eligible = api_client.get('/api/fiscal/documentos/vendas-elegiveis/', {'venda': other.pk})
     assert eligible.data['count'] == 0
+
+
+@pytest.mark.django_db
+def test_period_filters_documents_and_pending_sales_in_local_time(auth_client):
+    from datetime import datetime, timezone
+
+    config = ConfiguracaoFiscal.atual()
+    config.ambiente = 'producao'
+    config.save()
+    # Fortaleza: início de dezembro às 03h UTC; fim às 03h UTC de janeiro.
+    times = [
+        datetime(2026, 12, 1, 2, 59, 59, tzinfo=timezone.utc),
+        datetime(2026, 12, 1, 3, tzinfo=timezone.utc),
+        datetime(2027, 1, 1, 2, 59, 59, tzinfo=timezone.utc),
+        datetime(2027, 1, 1, 3, tzinfo=timezone.utc),
+    ]
+    expected = []
+    for index, moment in enumerate(times):
+        sale = VendaFactory(status='FINALIZADA', total='10.00')
+        note = document(sale, 'AUTORIZADA')
+        DocumentoFiscal.objects.filter(pk=note.pk).update(created_at=moment)
+        pending = VendaFactory(status='FINALIZADA', total='20.00', desconto='2.00')
+        VendaItemFactory(venda=pending, quantidade=1, preco_unitario='20.00')
+        type(pending).objects.filter(pk=pending.pk).update(data=moment)
+        if index in (1, 2):
+            expected.append(str(note.pk))
+    params = {'data_inicio': '2026-12-01', 'data_fim': '2026-12-31'}
+    listing = auth_client.get('/api/fiscal/documentos/', params)
+    assert listing.status_code == 200
+    assert {str(row['id']) for row in listing.data['results']} == set(expected)
+    totals = auth_client.get('/api/fiscal/documentos/totalizadores/', params)
+    assert totals.status_code == 200
+    assert totals.data['transmitidas']['quantidade'] == 2
+    assert Decimal(totals.data['transmitidas']['valor']) == Decimal('20.00')
+    assert totals.data['pendentes']['quantidade'] == 2
+    assert Decimal(totals.data['pendentes']['valor']) == Decimal('36.00')
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('params', [
+    {'data_inicio': 'invalida'},
+    {'data_fim': '2026-02-30'},
+    {'data_inicio': '2026-12-31', 'data_fim': '2026-12-01'},
+])
+def test_invalid_period_returns_validation_error(auth_client, params):
+    for path in ('/api/fiscal/documentos/', '/api/fiscal/documentos/totalizadores/'):
+        assert auth_client.get(path, params).status_code == 400

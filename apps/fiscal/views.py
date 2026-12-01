@@ -1,16 +1,18 @@
 from decimal import Decimal
+from datetime import datetime, time, timedelta
 
 from django.db.models import Count, Exists, F, OuterRef, Q, Sum
 from django.http import HttpResponse
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from cryptography.hazmat.primitives.serialization.pkcs12 import load_key_and_certificates
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 import base64
 import re
 
@@ -142,6 +144,32 @@ def _fiscal_error_response(exc):
     )
 
 
+def _filter_period(queryset, params, field):
+    dates = {}
+    for key in ('data_inicio', 'data_fim'):
+        value = params.get(key)
+        if not value:
+            continue
+        try:
+            dates[key] = parse_date(value)
+        except ValueError:
+            dates[key] = None
+        if dates[key] is None:
+            raise ValidationError({key: 'Informe uma data válida no formato AAAA-MM-DD.'})
+    if dates.get('data_inicio') and dates.get('data_fim') and dates['data_inicio'] > dates['data_fim']:
+        raise ValidationError({'data_fim': 'A data final deve ser igual ou posterior à inicial.'})
+    for key, date in dates.items():
+        # Intervalo fechado nas datas locais, incluindo todo o último dia.
+        if key == 'data_fim':
+            if date.year == 9999 and date.month == 12 and date.day == 31:
+                queryset = queryset.filter(**{f'{field}__date__lte': date})
+                continue
+            date += timedelta(days=1)
+        boundary = timezone.make_aware(datetime.combine(date, time.min))
+        queryset = queryset.filter(**{f'{field}__gte' if key == 'data_inicio' else f'{field}__lt': boundary})
+    return queryset
+
+
 @extend_schema(tags=["Fiscal"])
 class DocumentoFiscalViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
@@ -170,7 +198,7 @@ class DocumentoFiscalViewSet(viewsets.ReadOnlyModelViewSet):
         search = re.sub(r'[\s.\-]', '', self.request.query_params.get('q', '').strip())
         if search:
             queryset = queryset.filter(Q(numero__icontains=search) | Q(chave_acesso__icontains=search))
-        return queryset.order_by("-created_at")
+        return _filter_period(queryset, self.request.query_params, 'created_at').order_by("-created_at", "-pk")
 
     @extend_schema(request=EnviarXmlContadorSerializer)
     @action(detail=False, methods=['post'], url_path='enviar-xml-contador', permission_classes=[IsAuthenticated, IsGestaoFiscal])
@@ -203,6 +231,11 @@ class DocumentoFiscalViewSet(viewsets.ReadOnlyModelViewSet):
         ).filter(has_resolved=False, has_items=True)
         if not _is_gestao_user(request.user):
             pending = pending.filter(sessao__operador=request.user)
+        pending = _filter_period(pending, request.query_params, 'data')
+        if request.query_params.get('venda'):
+            pending = pending.filter(pk=request.query_params['venda'])
+        if any(request.query_params.get(key) for key in ('status', 'tipo', 'canal', 'referencia', 'q')):
+            pending = pending.filter(pk__in=documents.values('venda_id'))
         pending_totals = pending.aggregate(
             quantidade=Count('pk'), valor=Sum(F('total') - F('desconto')),
         )
