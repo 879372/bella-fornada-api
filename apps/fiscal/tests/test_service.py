@@ -49,7 +49,8 @@ class FakeBuilder:
 
 
 @pytest.mark.django_db
-def test_reenvia_documento_rejeitado_com_mesmo_numero(monkeypatch, admin_user):
+@pytest.mark.parametrize('status', ['REJEITADA', 'INDEFINIDO', 'ERRO'])
+def test_reenvia_documento_rejeitado_com_mesmo_numero(monkeypatch, admin_user, status):
     config = ConfiguracaoFiscal.atual()
     config.proximo_numero_nfce = 8
     config.save()
@@ -57,7 +58,7 @@ def test_reenvia_documento_rejeitado_com_mesmo_numero(monkeypatch, admin_user):
     document = DocumentoFiscal.objects.create(
         venda=venda,
         tipo="NFCE",
-        status="REJEITADA",
+        status=status,
         ambiente="homologacao",
         referencia=f"venda:{venda.id_externo}:nfce",
         numero="7",
@@ -82,6 +83,8 @@ def test_reenvia_documento_rejeitado_com_mesmo_numero(monkeypatch, admin_user):
     assert result.numero == "7"
     assert config.proximo_numero_nfce == 8
     assert FakeBuilder.calls[0][1]["numero"] == "7"
+    assert FakeBuilder.calls[0][1]["serie"] == "2"
+    assert FakeBuilder.calls[0][1]["referencia"] == document.referencia
     assert len(client.payloads) == 1
     assert TentativaFiscal.objects.filter(documento=document).count() == 1
 
@@ -139,6 +142,10 @@ def test_inutiliza_faixa_e_registra_retorno(monkeypatch, admin_user):
     config = ConfiguracaoFiscal.atual()
     config.ambiente = "homologacao"
     config.save()
+    document = DocumentoFiscal.objects.create(
+        tipo='NFCE', status='REJEITADA', ambiente='homologacao',
+        referencia='nova-inutilizacao', numero='3', serie='2',
+    )
     monkeypatch.setattr(
         "apps.fiscal.services.fiscal.InutilizacaoFiscalPayloadBuilder.build",
         lambda *args, **kwargs: {"acao": "inutilizarNumeracao"},
@@ -169,6 +176,9 @@ def test_inutiliza_faixa_e_registra_retorno(monkeypatch, admin_user):
     assert record.codigo_status == "102"
     assert record.ambiente == "homologacao"
     assert record.solicitada_por == admin_user
+    document.refresh_from_db()
+    assert document.status == 'INUTILIZADA'
+    assert document.eventos.get().status_novo == 'INUTILIZADA'
 
 
 @pytest.mark.django_db
@@ -396,3 +406,116 @@ def test_bloqueia_cancelamento_nfce_fora_do_prazo_do_rn():
 
     assert can_cancel is False
     assert "30 minutos" in reason
+
+
+@pytest.mark.django_db
+def test_inutilizacao_confirmada_concilia_documento_e_nao_retransmite():
+    config = ConfiguracaoFiscal.atual()
+    document = DocumentoFiscal.objects.create(
+        tipo='NFCE', status='REJEITADA', ambiente=config.ambiente,
+        referencia='inutilizacao-confirmada', numero='123', serie='1',
+    )
+    record = InutilizacaoNumeracao.objects.create(
+        tipo='NFCE', ambiente=config.ambiente, serie='1',
+        ano=timezone.localtime(document.created_at).year,
+        numero_inicial=123, numero_final=123, justificativa='Numeracao nao utilizada.',
+        status='INUTILIZADA', codigo_status='102',
+    )
+    service = FiscalService(client=SimpleNamespace())
+    returned = service.inutilizar_numeracao(
+        tipo='NFCE', serie='1', ano=record.ano, numero_inicial=123,
+        numero_final=123, justificativa='Numeracao nao utilizada.',
+    )
+    document.refresh_from_db()
+    assert returned.pk == record.pk
+    assert document.status == 'INUTILIZADA'
+    assert document.eventos.get().status_anterior == 'REJEITADA'
+    assert DocumentoFiscalSerializer(document).data['status_display'] == 'Numeração inutilizada'
+    assert DocumentoFiscalSerializer(document).data['pode_inutilizar'] is False
+    assert service.aplicar_inutilizacao(record) == 0
+    assert document.eventos.count() == 1
+
+
+@pytest.mark.django_db
+def test_conciliacao_nao_altera_autorizada_ou_outro_ano():
+    config = ConfiguracaoFiscal.atual()
+    authorized = DocumentoFiscal.objects.create(
+        tipo='NFCE', status='AUTORIZADA', ambiente=config.ambiente,
+        referencia='inutilizacao-autorizada', numero='123', serie='1',
+    )
+    rejected = DocumentoFiscal.objects.create(
+        tipo='NFCE', status='REJEITADA', ambiente=config.ambiente,
+        referencia='inutilizacao-outro-ano', numero='124', serie='1',
+    )
+    record = InutilizacaoNumeracao.objects.create(
+        tipo='NFCE', ambiente=config.ambiente, serie='1',
+        ano=timezone.localtime(authorized.created_at).year,
+        numero_inicial=123, numero_final=124, justificativa='Numeracao nao utilizada.',
+        status='INUTILIZADA', codigo_status='102',
+    )
+    DocumentoFiscal.objects.filter(pk=rejected.pk).update(created_at=rejected.created_at.replace(year=record.ano - 1))
+    assert FiscalService.aplicar_inutilizacao(record) == 0
+    authorized.refresh_from_db()
+    rejected.refresh_from_db()
+    assert authorized.status == 'AUTORIZADA'
+    assert rejected.status == 'REJEITADA'
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('code,message', [('100', 'DigestValue nao confere'), ('', 'Erro HTTP: 503')])
+def test_nao_inutiliza_rejeicao_com_indicacao_de_autorizacao_ou_timeout(code, message):
+    config = ConfiguracaoFiscal.atual()
+    document = DocumentoFiscal.objects.create(
+        tipo='NFCE', status='REJEITADA', ambiente=config.ambiente,
+        referencia='inutilizacao-ambigua', numero='123', serie='1',
+        codigo_status=code, mensagem_sefaz=message,
+    )
+    assert FiscalService.invalidation_state(document)[0] is False
+    with pytest.raises(FiscalConflictError, match='não confirmado'):
+        FiscalService(client=SimpleNamespace()).inutilizar_numeracao(
+            tipo='NFCE', serie='1', ano=timezone.localtime(document.created_at).year,
+            numero_inicial=123, numero_final=123, justificativa='Numeracao nao utilizada.',
+        )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('code,protocol,end,confirmed', [
+    ('563', '123456789012345', 123, True), ('563', '', 123, False),
+    ('256', '', 123, True), ('256', '', 124, False), ('241', '123456789012345', 123, False),
+])
+def test_ja_inutilizado_concilia_somente_faixa_identificada(monkeypatch, code, protocol, end, confirmed):
+    config = ConfiguracaoFiscal.atual()
+    doc = DocumentoFiscal.objects.create(tipo='NFCE', status='REJEITADA', ambiente=config.ambiente,
+        referencia='duplicidade-inutilizacao', numero='123', serie='1')
+    monkeypatch.setattr('apps.fiscal.services.fiscal.InutilizacaoFiscalPayloadBuilder.build', lambda self, **kwargs: kwargs)
+    calls = []
+    def invalidate(payload):
+        calls.append(payload)
+        return GeranetResponse({'situacao': 'erro', 'cstat': code, 'protocolo': protocol, 'mensagem': 'Já existe pedido de inutilização'}, 200)
+    service = FiscalService(client=SimpleNamespace(inutilizar_numeracao=invalidate))
+    kwargs = dict(tipo='NFCE', serie='1', ano=timezone.localtime(doc.created_at).year,
+        numero_inicial=123, numero_final=end, justificativa='Numeracao nao utilizada.')
+    record = service.inutilizar_numeracao(**kwargs)
+    doc.refresh_from_db()
+    assert (doc.status == 'INUTILIZADA') == confirmed
+    assert record.codigo_status == code
+    if confirmed:
+        assert doc.mensagem_sefaz == 'Numeração inutilizada na SEFAZ.'
+        assert DocumentoFiscalSerializer(doc).data['pode_inutilizar'] is False
+        assert service.inutilizar_numeracao(**kwargs).pk == record.pk
+        assert len(calls) == 1
+
+
+@pytest.mark.django_db
+def test_recupera_duplicidade_salva_sem_retransmitir():
+    config = ConfiguracaoFiscal.atual()
+    doc = DocumentoFiscal.objects.create(tipo='NFCE', status='REJEITADA', ambiente=config.ambiente,
+        referencia='duplicado-historico', numero='123', serie='1')
+    record = InutilizacaoNumeracao.objects.create(tipo='NFCE', ambiente=config.ambiente, serie='1',
+        ano=timezone.localtime(doc.created_at).year, numero_inicial=123, numero_final=123,
+        justificativa='Numeracao nao utilizada.', status='REJEITADA', codigo_status='563', protocolo='123456789012345')
+    result = FiscalService(client=SimpleNamespace()).inutilizar_numeracao(tipo='NFCE', serie='1', ano=record.ano,
+        numero_inicial=123, numero_final=123, justificativa='Numeracao nao utilizada.')
+    doc.refresh_from_db()
+    assert result.status == doc.status == 'INUTILIZADA'
+    assert result.pk == record.pk

@@ -14,11 +14,49 @@ from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.utils import timezone
 
-from apps.fiscal.models import ConfiguracaoFiscal, DocumentoFiscal
+from apps.fiscal.models import ConfiguracaoFiscal, DocumentoFiscal, InutilizacaoNumeracao
+from .fiscal import FiscalService
+from .filters import filter_period
 from .errors import FiscalConfigurationError, FiscalError, FiscalValidationError
 
 logger = logging.getLogger(__name__)
 MAX_ZIP_BYTES = 20 * 1024 * 1024
+
+
+def verificar_e_regularizar(config, inicio, fim, usuario=None):
+    documents = filter_period(
+        DocumentoFiscal.objects.filter(ambiente=config.ambiente),
+        {'data_inicio': inicio.isoformat(), 'data_fim': fim.isoformat()}, 'created_at',
+    ).exclude(status__in=[
+        DocumentoFiscal.Status.AUTORIZADA, DocumentoFiscal.Status.CANCELADA,
+        DocumentoFiscal.Status.INUTILIZADA,
+    ]).order_by('created_at', 'pk')
+    candidates = list(documents)
+    # Valide todo o lote antes de iniciar qualquer inutilização na SEFAZ.
+    blocked = [doc for doc in candidates if not FiscalService.invalidation_state(doc)[0]]
+    if blocked:
+        numbers = ', '.join(f'{doc.tipo} série {doc.serie or "—"} nº {doc.numero or "—"}' for doc in blocked[:10])
+        raise FiscalError(
+            f'Envio bloqueado: há {len(blocked)} documento(s) com erro ou situação fiscal não confirmada: {numbers}. '
+            'Consulte ou reprocese esses documentos antes de enviar. Nenhuma numeração foi inutilizada nesta verificação.',
+            http_status=409,
+        )
+    service = FiscalService()
+    for doc in candidates:
+        # Cada resultado confirmado fica salvo, mesmo se o próximo falhar.
+        record = service.inutilizar_numeracao(
+            tipo=doc.tipo, serie=doc.serie, ano=timezone.localtime(doc.created_at).year,
+            numero_inicial=int(doc.numero), numero_final=int(doc.numero),
+            justificativa='Numeração rejeitada não utilizada, regularizada antes do envio de XMLs ao contador.',
+            usuario=usuario,
+        )
+        if record.status != InutilizacaoNumeracao.Status.INUTILIZADA or not FiscalService.inutilizacao_confirmada(record):
+            raise FiscalError(
+                f'Envio bloqueado: a SEFAZ não confirmou a inutilização de {doc.tipo} série {doc.serie} nº {doc.numero}. '
+                'As inutilizações já confirmadas foram preservadas. Confira o histórico fiscal antes de tentar novamente.',
+                http_status=409,
+            )
+    return len(candidates)
 
 
 def compactar_xmls(config, inicio, fim):
@@ -43,10 +81,34 @@ def compactar_xmls(config, inicio, fim):
             count += 1
             if output.tell() > MAX_ZIP_BYTES:
                 raise FiscalValidationError('O ZIP excede 20 MB. Selecione um período menor para enviar.')
+        # Inclua protocolos correspondentes às notas do período, mesmo quando
+        # a regularização aconteceu em um mês posterior.
+        invalidated = filter_period(
+            DocumentoFiscal.objects.filter(ambiente=config.ambiente, status=DocumentoFiscal.Status.INUTILIZADA),
+            {'data_inicio': inicio.isoformat(), 'data_fim': fim.isoformat()}, 'created_at',
+        )
+        records = set()
+        for doc in invalidated:
+            record = InutilizacaoNumeracao.objects.filter(
+                ambiente=config.ambiente, tipo=doc.tipo, serie=doc.serie,
+                ano=timezone.localtime(doc.created_at).year,
+                status=InutilizacaoNumeracao.Status.INUTILIZADA, codigo_status__in=['102', '563', '256'],
+                numero_inicial__lte=int(doc.numero), numero_final__gte=int(doc.numero),
+            ).order_by('pk').first() if str(doc.numero).isdigit() else None
+            if (not record or not FiscalService.inutilizacao_confirmada(record) or not record.xml_conteudo
+                    or (record.codigo_status == '256' and not record.protocolo)):
+                raise FiscalError('Há numeração inutilizada sem protocolo XML disponível. Regularize antes de enviar.', http_status=409)
+            if record.pk not in records:
+                entry = zipfile.ZipInfo(f'inutilizacoes/{record.tipo}-{record.serie}-{record.ano}-{record.numero_inicial}-{record.numero_final}-{record.id_externo}.xml', (1980, 1, 1, 0, 0, 0))
+                archive.writestr(entry, bytes(record.xml_conteudo), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+                records.add(record.pk)
+                count += 1
+                if output.tell() > MAX_ZIP_BYTES:
+                    raise FiscalValidationError('O ZIP excede 20 MB. Selecione um período menor para enviar.')
     if missing:
         raise FiscalError(f'Há {missing} nota(s) do período sem XML disponível. Regularize esses documentos antes do envio.', http_status=409)
     if not count:
-        raise FiscalValidationError('Nenhuma NF-e ou NFC-e autorizada ou cancelada com XML foi encontrada no período e ambiente selecionados.')
+        raise FiscalValidationError('Nenhuma nota ou inutilização com XML foi encontrada no período e ambiente selecionados.')
     content = output.getvalue()
     if len(content) > MAX_ZIP_BYTES:
         raise FiscalValidationError('O ZIP excede 20 MB. Selecione um período menor para enviar.')
@@ -63,6 +125,7 @@ def enviar_xmls_contador(*, data_inicio, data_fim, email='', usuario=None):
         raise FiscalValidationError('Informe um e-mail válido para o contador e um remetente válido na configuração fiscal.')
     if not settings.RESEND_API_KEY:
         raise FiscalConfigurationError('O envio por e-mail ainda não foi configurado no servidor (Resend).')
+    verificar_e_regularizar(config, data_inicio, data_fim, usuario)
     content, count = compactar_xmls(config, data_inicio, data_fim)
     filename = f'xmls-fiscais-{data_inicio.isoformat()}-a-{data_fim.isoformat()}-{config.ambiente}.zip'
     company = (config.nome_fantasia or config.razao_social or 'Bella Fornada').replace('\r', ' ').replace('\n', ' ')
@@ -71,7 +134,7 @@ def enviar_xmls_contador(*, data_inicio, data_fim, email='', usuario=None):
         'from': formataddr((company, config.email_remetente)),
         'to': [recipient],
         'subject': f'XMLs fiscais - {company} - {period}',
-        'text': f'Seguem em anexo {count} XML(s) de NF-e e NFC-e autorizadas ou canceladas de {company}.\nPeríodo de emissão: {period}.\nAmbiente: {config.ambiente}.\nOs arquivos estão compactados em ZIP.',
+        'text': f'Seguem em anexo {count} XML(s) de NF-e e NFC-e autorizadas ou canceladas e protocolos de inutilização de {company}.\nPeríodo de emissão: {period}.\nAmbiente: {config.ambiente}.\nOs arquivos estão compactados em ZIP.',
         'attachments': [{'filename': filename, 'content': base64.b64encode(content).decode('ascii'), 'content_type': 'application/zip'}],
     }
     fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True).encode()).hexdigest()

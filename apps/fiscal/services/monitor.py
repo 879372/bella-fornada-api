@@ -8,6 +8,7 @@ from django.utils import timezone
 from apps.fiscal.crypto import decrypt_secret
 from apps.fiscal.models import ConfiguracaoFiscal, DocumentoFiscal
 from apps.vendas.models import Venda
+from .filters import filter_period
 
 
 class FiscalMonitorService:
@@ -15,9 +16,12 @@ class FiscalMonitorService:
     PROCESSING_WARNING_MINUTES = 5
 
     @classmethod
-    def build(cls):
+    def build(cls, params=None):
+        params = params or {}
         config = ConfiguracaoFiscal.atual()
-        documents = DocumentoFiscal.all_objects.filter(ambiente=config.ambiente)
+        documents = filter_period(
+            DocumentoFiscal.all_objects.filter(ambiente=config.ambiente), params, 'created_at'
+        )
         counts = {
             row["status"]: row["total"]
             for row in documents.values("status").annotate(total=Count("id"))
@@ -31,7 +35,7 @@ class FiscalMonitorService:
             venda_id=OuterRef("pk"), ambiente=config.ambiente
         )
         sales_without_document = (
-            Venda.objects.filter(status="FINALIZADA")
+            filter_period(Venda.objects.filter(status="FINALIZADA"), params, 'data')
             .annotate(has_document=Exists(any_document))
             .filter(has_document=False)
             .count()

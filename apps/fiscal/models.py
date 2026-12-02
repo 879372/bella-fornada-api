@@ -19,6 +19,7 @@ class DocumentoFiscal(BaseModel):
         CANCELADA = "CANCELADA", "Cancelada"
         ERRO = "ERRO", "Erro"
         INDEFINIDO = "INDEFINIDO", "Resultado indefinido"
+        INUTILIZADA = "INUTILIZADA", "Numeração inutilizada"
 
     class Ambiente(models.TextChoices):
         HOMOLOGACAO = "homologacao", "Homologação"

@@ -52,7 +52,7 @@ def test_sends_original_xmls_in_zip_all_pages_local_date_boundaries_and_environm
     invoice(status='CANCELADA', created='2026-11-30T23:59:59.999999-03:00', xml=b'<nfeProc>cancelada</nfeProc>')
     for number in range(49):
         invoice(xml=f'<nfeProc>nota-{number}</nfeProc>'.encode())
-    invoice(status='REJEITADA')
+    invoice(status='REJEITADA', created='2026-10-31T12:00:00-03:00')
     invoice(environment='homologacao')
     invoice(created='2026-12-01T00:00:00-03:00')
     invoice(created='2026-10-31T23:59:59.999999-03:00')
@@ -158,3 +158,127 @@ def test_configuration_persists_email_and_never_exposes_resend_key(auth_client, 
     assert response.data['resend_configurado'] is True
     assert 're_test_only' not in str(response.data)
     assert auth_client.patch('/api/fiscal/configuracao/', {'email_contador': 'invalido'}, format='json').status_code == 400
+
+
+@pytest.fixture
+def fiscal_client(monkeypatch):
+    from apps.fiscal.services.client import GeranetResponse
+    from apps.fiscal.services.fiscal import FiscalService
+
+    calls = []
+    def invalidate(payload):
+        calls.append(payload)
+        return GeranetResponse({'situacao': 'sucesso', 'cstat': '102', 'protocolo': '987', 'xml': b'<procInutNFe>confirmada</procInutNFe>'.hex()}, 200)
+    client = SimpleNamespace(inutilizar_numeracao=invalidate)
+    monkeypatch.setattr(FiscalService, '_client_for', lambda self, config: client)
+    monkeypatch.setattr('apps.fiscal.services.fiscal.InutilizacaoFiscalPayloadBuilder.build', lambda self, **kwargs: kwargs)
+    return client, calls
+
+
+@pytest.mark.django_db
+def test_regularizes_rejection_before_email_and_includes_protocol_on_retry(auth_client, configured, fiscal_client):
+    from apps.fiscal.models import InutilizacaoNumeracao
+    _, emails = configured
+    _, invalidations = fiscal_client
+    rejected = invoice(status='REJEITADA', xml=None)
+    outside = invoice(created='2026-10-20T12:00:00-03:00', status='ERRO')
+    DocumentoFiscal.objects.filter(pk=outside.pk).update(numero='124')
+    invoice(environment='homologacao', status='REJEITADA')
+    response = send(auth_client)
+    assert response.status_code == 200, response.data
+    rejected.refresh_from_db()
+    assert rejected.status == 'INUTILIZADA'
+    assert len(invalidations) == 1
+    assert invalidations[0]['numero_inicial'] == invalidations[0]['numero_final'] == 123
+    assert invalidations[0]['ano'] == 2026
+    record = InutilizacaoNumeracao.objects.get()
+    assert record.solicitada_por == auth_client.handler._force_user
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(emails[0][1]['json']['attachments'][0]['content']))) as archive:
+        assert len(archive.namelist()) == 1
+        assert archive.namelist()[0].startswith('inutilizacoes/')
+        assert archive.read(archive.namelist()[0]) == b'<procInutNFe>confirmada</procInutNFe>'
+    assert send(auth_client).status_code == 200
+    assert len(invalidations) == 1
+    assert emails[0][1]['headers']['Idempotency-Key'] == emails[1][1]['headers']['Idempotency-Key']
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('status,message,code', [
+    ('ERRO', '', ''), ('INDEFINIDO', '', ''), ('PROCESSANDO', '', ''), ('PENDENTE', '', ''),
+    ('REJEITADA', 'Connection timed out', ''), ('REJEITADA', '', '100'),
+])
+def test_uncertain_result_blocks_entire_batch_without_invalidating(auth_client, configured, fiscal_client, status, message, code):
+    _, emails = configured
+    _, invalidations = fiscal_client
+    invoice(status='REJEITADA')
+    blocked = invoice(status=status)
+    DocumentoFiscal.objects.filter(pk=blocked.pk).update(mensagem_sefaz=message, codigo_status=code, numero='124')
+    response = send(auth_client)
+    assert response.status_code == 409
+    assert 'Envio bloqueado' in response.data['detail']
+    assert emails == invalidations == []
+
+
+@pytest.mark.django_db
+def test_failed_invalidation_blocks_email(auth_client, configured, fiscal_client):
+    from apps.fiscal.services.client import GeranetResponse
+    client, _ = fiscal_client
+    _, emails = configured
+    invoice(status='REJEITADA')
+    client.inutilizar_numeracao = lambda payload: GeranetResponse({'situacao': 'erro', 'cstat': '241', 'mensagem': 'Rejeitada'}, 200)
+    response = send(auth_client)
+    assert response.status_code == 409
+    assert 'não confirmou' in response.data['detail']
+    assert emails == []
+
+
+@pytest.mark.django_db
+def test_missing_invalidation_xml_blocks_email_after_confirmation(auth_client, configured, fiscal_client):
+    from apps.fiscal.services.client import GeranetResponse
+    client, _ = fiscal_client
+    _, emails = configured
+    note = invoice(status='REJEITADA')
+    client.inutilizar_numeracao = lambda payload: GeranetResponse({'situacao': 'sucesso', 'cstat': '102'}, 200)
+    response = send(auth_client)
+    assert response.status_code == 409
+    assert 'sem protocolo XML' in response.data['detail']
+    note.refresh_from_db()
+    assert note.status == 'INUTILIZADA'
+    assert emails == []
+
+
+@pytest.mark.django_db
+def test_partial_failure_preserves_confirmed_invalidation_and_retry_reuses_it(auth_client, configured, fiscal_client):
+    from apps.fiscal.models import InutilizacaoNumeracao
+    from apps.fiscal.services.client import GeranetResponse
+    client, invalidations = fiscal_client
+    _, emails = configured
+    first = invoice(status='REJEITADA')
+    second = invoice(status='REJEITADA')
+    DocumentoFiscal.objects.filter(pk=second.pk).update(numero='124')
+    original = client.inutilizar_numeracao
+    def fail_second(payload):
+        if payload['numero_inicial'] == 124:
+            return GeranetResponse({'situacao': 'erro', 'cstat': '241'}, 200)
+        return original(payload)
+    client.inutilizar_numeracao = fail_second
+    assert send(auth_client).status_code == 409
+    first.refresh_from_db(); second.refresh_from_db()
+    assert first.status == 'INUTILIZADA'
+    assert second.status == 'REJEITADA'
+    assert InutilizacaoNumeracao.objects.filter(status='INUTILIZADA').count() == 1
+    assert emails == []
+    client.inutilizar_numeracao = original
+    assert send(auth_client).status_code == 200
+    assert [call['numero_inicial'] for call in invalidations] == [123, 124]
+    assert InutilizacaoNumeracao.objects.filter(status='INUTILIZADA').count() == 2
+
+
+@pytest.mark.django_db
+def test_authorized_number_is_not_invalidated(auth_client, configured, fiscal_client):
+    _, emails = configured
+    _, invalidations = fiscal_client
+    invoice(status='REJEITADA')
+    invoice(status='AUTORIZADA')
+    assert send(auth_client).status_code == 409
+    assert emails == invalidations == []

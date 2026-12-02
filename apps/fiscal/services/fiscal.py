@@ -31,10 +31,22 @@ AMBIGUOUS_RESPONSE_MARKERS = (
     "timeout",
     "timed out",
     "curl error 28",
+    "http: 503",
+    "http error 503",
 )
 
 
 class FiscalService:
+    @staticmethod
+    def inutilizacao_confirmada(record):
+        if record.codigo_status == '102':
+            return record.status == InutilizacaoNumeracao.Status.INUTILIZADA
+        if record.codigo_status == '563':
+            return str(record.protocolo).isdigit() and len(record.protocolo) == 15
+        # 256 numa faixa informa apenas sobreposição; num único número,
+        # identifica exatamente a numeração já inutilizada.
+        return record.codigo_status == '256' and record.numero_inicial == record.numero_final
+
     def __init__(self, *, client=None):
         self._client = client
 
@@ -74,6 +86,10 @@ class FiscalService:
 
     @classmethod
     def invalidation_state(cls, document):
+        if document.status == DocumentoFiscal.Status.INUTILIZADA:
+            return False, "Esta numeração já foi inutilizada na SEFAZ."
+        if document.codigo_status == "100":
+            return False, "Há indicação de autorização. Confira o documento na SEFAZ antes de inutilizar."
         if not str(document.numero or "").isdigit() or not str(document.serie or "").isdigit():
             return False, "O documento não possui número e série válidos para inutilização."
         if document.status == DocumentoFiscal.Status.INDEFINIDO or cls._is_ambiguous_message(
@@ -100,6 +116,7 @@ class FiscalService:
             if existing.status in {
                 DocumentoFiscal.Status.REJEITADA,
                 DocumentoFiscal.Status.INDEFINIDO,
+                DocumentoFiscal.Status.ERRO,
             }:
                 return self._retry_document(existing, venda=venda, usuario=usuario)
             return existing, False
@@ -152,6 +169,7 @@ class FiscalService:
             if document.status not in {
                 DocumentoFiscal.Status.REJEITADA,
                 DocumentoFiscal.Status.INDEFINIDO,
+                DocumentoFiscal.Status.ERRO,
             }:
                 return document, False
 
@@ -195,7 +213,7 @@ class FiscalService:
                 status_novo=DocumentoFiscal.Status.PROCESSANDO,
                 descricao=(
                     "Reprocessamento de documento com resultado indefinido solicitado à Geranet."
-                    if old_status == DocumentoFiscal.Status.INDEFINIDO
+                    if old_status in {DocumentoFiscal.Status.INDEFINIDO, DocumentoFiscal.Status.ERRO}
                     else "Reenvio de documento rejeitado solicitado à Geranet."
                 ),
             )
@@ -325,6 +343,19 @@ class FiscalService:
                 + "."
             )
 
+        previous = InutilizacaoNumeracao.objects.filter(
+            tipo=tipo, ambiente=config.ambiente, serie=serie, ano=ano,
+            codigo_status__in=['102', '563', '256'],
+            numero_inicial__lte=numero_inicial, numero_final__gte=numero_final,
+        )
+        for confirmed in previous:
+            if self.inutilizacao_confirmada(confirmed):
+                if confirmed.status != InutilizacaoNumeracao.Status.INUTILIZADA:
+                    confirmed.status = InutilizacaoNumeracao.Status.INUTILIZADA
+                    confirmed.save(update_fields=['status', 'updated_at'])
+                self.aplicar_inutilizacao(confirmed)
+                return confirmed
+
         unresolved_documents = DocumentoFiscal.all_objects.filter(
             tipo=tipo,
             ambiente=config.ambiente,
@@ -336,7 +367,7 @@ class FiscalService:
                 DocumentoFiscal.Status.ERRO,
                 DocumentoFiscal.Status.REJEITADA,
             ],
-        ).only("numero", "status", "mensagem_sefaz")
+        ).only("numero", "status", "mensagem_sefaz", "codigo_status")
         unresolved_numbers = sorted(
             int(document.numero)
             for document in unresolved_documents
@@ -345,6 +376,7 @@ class FiscalService:
             and (
                 document.status != DocumentoFiscal.Status.REJEITADA
                 or self._is_ambiguous_message(document.mensagem_sefaz)
+                or document.codigo_status == "100"
             )
         )
         if unresolved_numbers:
@@ -411,7 +443,11 @@ class FiscalService:
         )
         record.codigo_status = self._safe(data.get("cstat"), 20)
         record.mensagem_sefaz = sanitize_text(data.get("mensagem", ""), max_length=500)
-        record.protocolo = self._safe(data.get("protocolo"), 50)
+        protocol = str(data.get("protocolo") or '').strip()
+        record.protocolo = protocol if protocol.isdigit() and len(protocol) <= 50 else ''
+        if self.inutilizacao_confirmada(record):
+            successful = True
+            record.status = InutilizacaoNumeracao.Status.INUTILIZADA
         try:
             record.xml_conteudo = self._decode_hex(data.get("xml"), "XML")
         except GeranetAPIError as exc:
@@ -420,7 +456,38 @@ class FiscalService:
             record.save(update_fields=["status", "mensagem_sefaz", "updated_at"])
             raise
         record.save()
+        if successful:
+            self.aplicar_inutilizacao(record)
         return record
+
+    @staticmethod
+    def aplicar_inutilizacao(record):
+        """Concilia o histórico com retorno fiscal que identifica a faixa."""
+        if record.status != InutilizacaoNumeracao.Status.INUTILIZADA or not FiscalService.inutilizacao_confirmada(record):
+            return 0
+        changed = 0
+        with transaction.atomic():
+            documents = DocumentoFiscal.all_objects.select_for_update().filter(
+                tipo=record.tipo, ambiente=record.ambiente, serie=record.serie,
+                created_at__year=record.ano,
+            ).exclude(status__in=[
+                DocumentoFiscal.Status.AUTORIZADA, DocumentoFiscal.Status.CANCELADA,
+                DocumentoFiscal.Status.INUTILIZADA,
+            ])
+            for document in documents:
+                if not document.numero.isdigit() or not record.numero_inicial <= int(document.numero) <= record.numero_final:
+                    continue
+                old_status = document.status
+                document.status = DocumentoFiscal.Status.INUTILIZADA
+                document.mensagem_sefaz = 'Numeração inutilizada na SEFAZ.'
+                document.save(update_fields=["status", "mensagem_sefaz", "updated_at"])
+                EventoFiscal.objects.create(
+                    documento=document, tipo=EventoFiscal.Tipo.STATUS_ALTERADO,
+                    status_anterior=old_status, status_novo=document.status,
+                    descricao=f"Numeração inutilizada na SEFAZ. Registro de inutilização {record.pk}, retorno {record.codigo_status}.",
+                )
+                changed += 1
+        return changed
 
     def carta_correcao(self, document, *, texto_correcao, usuario=None):
         texto_correcao = sanitize_text(texto_correcao, max_length=1000)
