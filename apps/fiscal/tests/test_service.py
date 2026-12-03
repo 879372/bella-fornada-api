@@ -463,19 +463,33 @@ def test_conciliacao_nao_altera_autorizada_ou_outro_ano():
 
 @pytest.mark.django_db
 @pytest.mark.parametrize('code,message', [('100', 'DigestValue nao confere'), ('', 'Erro HTTP: 503')])
-def test_nao_inutiliza_rejeicao_com_indicacao_de_autorizacao_ou_timeout(code, message):
+@pytest.mark.parametrize('confirmed', [True, False])
+def test_solicita_inutilizacao_de_rejeitada_sem_reemitir_e_aguarda_sefaz(monkeypatch, code, message, confirmed):
     config = ConfiguracaoFiscal.atual()
+    config.ambiente = 'producao'
+    config.save()
     document = DocumentoFiscal.objects.create(
         tipo='NFCE', status='REJEITADA', ambiente=config.ambiente,
         referencia='inutilizacao-ambigua', numero='123', serie='1',
         codigo_status=code, mensagem_sefaz=message,
     )
-    assert FiscalService.invalidation_state(document)[0] is False
-    with pytest.raises(FiscalConflictError, match='não confirmado'):
-        FiscalService(client=SimpleNamespace()).inutilizar_numeracao(
-            tipo='NFCE', serie='1', ano=timezone.localtime(document.created_at).year,
-            numero_inicial=123, numero_final=123, justificativa='Numeracao nao utilizada.',
-        )
+    assert DocumentoFiscalSerializer(document).data['pode_inutilizar'] is True
+    monkeypatch.setattr('apps.fiscal.services.fiscal.InutilizacaoFiscalPayloadBuilder.build',
+                        lambda *args, **kwargs: {'acao': 'inutilizarNumeracao'})
+    calls = []
+    def invalidate(payload):
+        calls.append(payload)
+        return GeranetResponse({'situacao': 'sucesso' if confirmed else 'erro',
+            'cstat': '102' if confirmed else '241', 'mensagem': 'Retorno da SEFAZ'}, 200)
+    record = FiscalService(client=SimpleNamespace(inutilizar_numeracao=invalidate)).inutilizar_numeracao(
+        tipo='NFCE', serie='1', ano=timezone.localtime(document.created_at).year,
+        numero_inicial=123, numero_final=123, justificativa='Numeracao nao utilizada.',
+        allow_uncertain_rejection=True,
+    )
+    document.refresh_from_db()
+    assert calls == [{'acao': 'inutilizarNumeracao'}]
+    assert record.status == ('INUTILIZADA' if confirmed else 'REJEITADA')
+    assert document.status == ('INUTILIZADA' if confirmed else 'REJEITADA')
 
 
 @pytest.mark.django_db

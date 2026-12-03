@@ -387,6 +387,7 @@ class InutilizacaoNumeracaoViewSet(viewsets.ReadOnlyModelViewSet):
             record = FiscalService().inutilizar_numeracao(
                 **serializer.validated_data,
                 usuario=request.user,
+                allow_uncertain_rejection=True,
             )
         except FiscalError as exc:
             return _fiscal_error_response(exc)

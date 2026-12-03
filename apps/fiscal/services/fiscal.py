@@ -85,15 +85,15 @@ class FiscalService:
         return int(http_status or 0) >= 500 or cls._is_ambiguous_message(message)
 
     @classmethod
-    def invalidation_state(cls, document):
+    def invalidation_state(cls, document, *, allow_uncertain_rejection=False):
         if document.status == DocumentoFiscal.Status.INUTILIZADA:
             return False, "Esta numeração já foi inutilizada na SEFAZ."
-        if document.codigo_status == "100":
+        if document.codigo_status == "100" and not allow_uncertain_rejection:
             return False, "Há indicação de autorização. Confira o documento na SEFAZ antes de inutilizar."
         if not str(document.numero or "").isdigit() or not str(document.serie or "").isdigit():
             return False, "O documento não possui número e série válidos para inutilização."
-        if document.status == DocumentoFiscal.Status.INDEFINIDO or cls._is_ambiguous_message(
-            document.mensagem_sefaz
+        if document.status == DocumentoFiscal.Status.INDEFINIDO or (
+            cls._is_ambiguous_message(document.mensagem_sefaz) and not allow_uncertain_rejection
         ):
             return (
                 False,
@@ -101,6 +101,8 @@ class FiscalService:
             )
         if document.status != DocumentoFiscal.Status.REJEITADA:
             return False, "Somente numeração com rejeição definitiva pode ser inutilizada."
+        if document.codigo_status == "100" or cls._is_ambiguous_message(document.mensagem_sefaz):
+            return True, "Solicite a inutilização sem reenviar a nota. A SEFAZ precisa confirmar se a numeração está disponível."
         return True, "Numeração rejeitada definitivamente e disponível para inutilização."
 
     def emitir(self, *, venda, tipo, usuario=None, canal=DocumentoFiscal.Canal.PDV,
@@ -305,6 +307,7 @@ class FiscalService:
         numero_final,
         justificativa,
         usuario=None,
+        allow_uncertain_rejection=False,
     ):
         tipo = str(tipo).upper()
         serie = str(serie).strip()
@@ -373,10 +376,14 @@ class FiscalService:
             for document in unresolved_documents
             if str(document.numero).isdigit()
             and numero_inicial <= int(document.numero) <= numero_final
+            # Para rejeitadas, solicita apenas a inutilização; nunca reemite.
+            # A resposta da SEFAZ determina se a numeração pode ser inutilizada.
             and (
                 document.status != DocumentoFiscal.Status.REJEITADA
-                or self._is_ambiguous_message(document.mensagem_sefaz)
-                or document.codigo_status == "100"
+                or (not allow_uncertain_rejection and (
+                    self._is_ambiguous_message(document.mensagem_sefaz)
+                    or document.codigo_status == "100"
+                ))
             )
         )
         if unresolved_numbers:

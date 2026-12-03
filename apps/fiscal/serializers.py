@@ -212,7 +212,7 @@ class DocumentoFiscalSerializer(serializers.ModelSerializer):
         return self._cancellation_state(obj)[0]
 
     def get_pode_inutilizar(self, obj):
-        return FiscalService.invalidation_state(obj)[0]
+        return FiscalService.invalidation_state(obj, allow_uncertain_rejection=True)[0]
 
     def get_prazo_cancelamento_em(self, obj):
         return self._cancellation_state(obj)[1]
@@ -221,7 +221,7 @@ class DocumentoFiscalSerializer(serializers.ModelSerializer):
         return self._cancellation_state(obj)[2]
 
     def get_motivo_inutilizacao(self, obj):
-        return FiscalService.invalidation_state(obj)[1]
+        return FiscalService.invalidation_state(obj, allow_uncertain_rejection=True)[1]
 
     def _cancellation_state(self, obj):
         if not hasattr(self, "_cancellation_states"):
