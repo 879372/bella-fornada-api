@@ -653,7 +653,11 @@ class FiscalService:
 
     @staticmethod
     def _safe(value, length):
-        return sanitize_text(value or "", max_length=length)
+        value = str(value or "").strip()
+        # Identificadores fiscais precisam ser preservados para eventos posteriores.
+        if value.isascii() and value.isdigit():
+            return value[:length]
+        return sanitize_text(value, max_length=length)
 
     @staticmethod
     def _finish_success(attempt, response):

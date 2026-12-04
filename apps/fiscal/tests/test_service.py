@@ -582,3 +582,27 @@ def test_recupera_duplicidade_salva_sem_retransmitir():
     doc.refresh_from_db()
     assert result.status == doc.status == 'INUTILIZADA'
     assert result.pk == record.pk
+
+
+@pytest.mark.django_db
+def test_autorizacao_preserva_chave_e_protocolo_para_cancelamento():
+    venda = VendaFactory(status="FINALIZADA", total=Decimal("10.00"))
+    document = DocumentoFiscal.objects.create(
+        venda=venda, tipo="NFCE", status="PROCESSANDO", ambiente="homologacao",
+        referencia=f"venda:{venda.id_externo}:nfce", numero="1", serie="1",
+    )
+    FiscalService()._apply_response(document, {
+        "situacao": "sucesso", "cstat": "100", "chave": "1" * 44,
+        "protocolo": "123456789012345", "mensagem": "Autorizado",
+    }, 200, cancellation=False)
+    document.refresh_from_db()
+    assert document.chave_acesso == "1" * 44
+    assert document.protocolo == "123456789012345"
+    FiscalService()._apply_response(document, {
+        "situacao": "sucesso", "cstat": "135", "protocolo": "987654321012345",
+        "mensagem": "Evento registrado",
+    }, 200, cancellation=True)
+    document.refresh_from_db()
+    assert document.chave_acesso == "1" * 44
+    assert document.protocolo == "987654321012345"
+    assert document.status == "CANCELADA"
