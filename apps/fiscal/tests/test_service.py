@@ -384,14 +384,15 @@ def test_registra_carta_correcao_da_nfe(monkeypatch, admin_user):
 
 
 @pytest.mark.django_db
-def test_bloqueia_cancelamento_nfce_fora_do_prazo_do_rn():
+@pytest.mark.parametrize("tipo,permitido", [("NFCE", True), ("NFE", False)])
+def test_cancelamento_fora_do_prazo_do_rn(tipo, permitido):
     config = ConfiguracaoFiscal.atual()
     config.uf = "RN"
     config.save()
-    venda = VendaFactory(status="FINALIZADA", total="10.00")
+    venda = VendaFactory(status="FINALIZADA", total=Decimal("10.00"))
     document = DocumentoFiscal.objects.create(
         venda=venda,
-        tipo="NFCE",
+        tipo=tipo,
         status="AUTORIZADA",
         ambiente="homologacao",
         referencia=f"venda:{venda.id_externo}:nfce",
@@ -399,13 +400,61 @@ def test_bloqueia_cancelamento_nfce_fora_do_prazo_do_rn():
         serie="2",
         chave_acesso="1" * 44,
         protocolo="123",
-        autorizada_em=timezone.now() - timedelta(minutes=31),
+        autorizada_em=timezone.now() - timedelta(days=1, minutes=1),
     )
 
     can_cancel, _deadline, reason = FiscalService.cancellation_state(document, config)
 
-    assert can_cancel is False
-    assert "30 minutos" in reason
+    assert can_cancel is permitido
+    if permitido:
+        assert "Geranet" in reason
+        assert "30 minutos" in reason
+        assert DocumentoFiscalSerializer(document).data["pode_cancelar"] is True
+    else:
+        assert "24 horas" in reason
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("aceito", [True, False])
+def test_envia_cancelamento_nfce_expirada_e_respeita_retorno(monkeypatch, aceito):
+    config = ConfiguracaoFiscal.atual()
+    config.uf = "RN"
+    config.save()
+    venda = VendaFactory(status="FINALIZADA", total=Decimal("10.00"))
+    document = DocumentoFiscal.objects.create(
+        venda=venda, tipo="NFCE", status="AUTORIZADA", ambiente=config.ambiente,
+        referencia=f"venda:{venda.id_externo}:nfce", numero="1", serie="2",
+        chave_acesso="1" * 44, protocolo="123", codigo_status="100",
+        autorizada_em=timezone.now() - timedelta(days=1),
+    )
+    payload = {"acao": "cancelar", "chave": document.chave_acesso, "modelo": "65"}
+    monkeypatch.setattr(
+        "apps.fiscal.services.fiscal.VendaFiscalPayloadBuilder.build_cancellation",
+        lambda self, doc, reason: payload,
+    )
+    enviados = []
+
+    def cancelar(data):
+        enviados.append(data)
+        return GeranetResponse(data={
+            "situacao": "sucesso" if aceito else "erro",
+            "cstat": "135" if aceito else "501",
+            "mensagem": "Evento registrado" if aceito else "Prazo de cancelamento excedido",
+        }, status_code=200)
+
+    service = FiscalService(client=SimpleNamespace(cancelar=cancelar))
+    if aceito:
+        service.cancelar(document, "Destinatário não identificado na emissão.")
+    else:
+        with pytest.raises(GeranetAPIError, match="Prazo de cancelamento excedido"):
+            service.cancelar(document, "Destinatário não identificado na emissão.")
+    document.refresh_from_db()
+    assert enviados == [payload]
+    assert document.status == ("CANCELADA" if aceito else "AUTORIZADA")
+    attempt = document.tentativas.get()
+    assert attempt.resultado == ("SUCESSO" if aceito else "ERRO")
+
+
 
 
 @pytest.mark.django_db

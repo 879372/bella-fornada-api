@@ -255,6 +255,11 @@ class FiscalService:
         )
         if timezone.now() > limit:
             label = "30 minutos" if document.tipo == DocumentoFiscal.Tipo.NFCE else "24 horas"
+            if document.tipo == DocumentoFiscal.Tipo.NFCE:
+                return True, limit, (
+                    "O prazo normal de cancelamento no RN (30 minutos) expirou. "
+                    "A solicitação será enviada à Geranet e depende de aceitação da SEFAZ."
+                )
             return False, limit, f"O prazo normal de cancelamento no RN ({label}) expirou."
         return True, limit, "Documento dentro do prazo normal de cancelamento."
 
