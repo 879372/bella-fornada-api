@@ -1,7 +1,7 @@
 import binascii
 import logging
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from django.db import IntegrityError, transaction
 from django.db.models import Max
@@ -18,8 +18,20 @@ from apps.fiscal.models import (
 
 from .client import FiscalBinaryResponse, GeranetClient
 from .errors import FiscalConflictError, FiscalValidationError, GeranetAPIError
-from .payloads import InutilizacaoFiscalPayloadBuilder, VendaFiscalPayloadBuilder
+from .payloads import (
+    InutilizacaoFiscalPayloadBuilder,
+    NFeConsultaPayloadBuilder,
+    VendaFiscalPayloadBuilder,
+    access_key_from_payload,
+)
 from .security import extract_safe_error, sanitize_text
+from .xml import (
+    access_key_from_xml,
+    authorization_details,
+    authorized_xml_from_response,
+    decode_hex_xml,
+    is_processed_authorized_xml,
+)
 
 logger = logging.getLogger(__name__)
 REFERENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
@@ -88,7 +100,7 @@ class FiscalService:
     def invalidation_state(cls, document, *, allow_uncertain_rejection=False):
         if document.status == DocumentoFiscal.Status.INUTILIZADA:
             return False, "Esta numeração já foi inutilizada na SEFAZ."
-        if document.codigo_status == "100" and not allow_uncertain_rejection:
+        if document.codigo_status == "100":
             return False, "Há indicação de autorização. Confira o documento na SEFAZ antes de inutilizar."
         if not str(document.numero or "").isdigit() or not str(document.serie or "").isdigit():
             return False, "O documento não possui número e série válidos para inutilização."
@@ -139,6 +151,7 @@ class FiscalService:
                     tipo=tipo, status=DocumentoFiscal.Status.PROCESSANDO,
                     ambiente=config.ambiente, referencia=reference,
                     valor_total=venda.total_liquido, numero=str(number), serie=series,
+                    chave_acesso=access_key_from_payload(config, payload),
                     solicitada_por=usuario if getattr(usuario, "is_authenticated", False) else None,
                 )
                 setattr(config, number_field, number + 1)
@@ -160,12 +173,35 @@ class FiscalService:
             response = self._client_for(config).emitir(payload)
         except GeranetAPIError as exc:
             self._finish_error(document, attempt, exc, mark_document_error=True)
+            document.refresh_from_db()
+            if self._needs_consultation(document):
+                document = self._consult_after_emission(document, config=config, usuario=usuario)
+                if document.status == DocumentoFiscal.Status.AUTORIZADA:
+                    return document, True
             raise
         document = self._apply_response(document, response.data, response.status_code, cancellation=False)
         self._finish_success(attempt, response)
+        if self._needs_consultation(document):
+            document = self._consult_after_emission(document, config=config, usuario=usuario)
         return document, True
 
     def _retry_document(self, document, *, venda, usuario=None):
+        if self._needs_consultation(document):
+            key = document.chave_acesso
+            if not key and document.xml_conteudo:
+                key = access_key_from_xml(bytes(document.xml_conteudo))
+            if not key:
+                raise FiscalConflictError(
+                    "A situação fiscal ainda é incerta e não há chave salva para consultar. Não reenvie este documento."
+                )
+            document.chave_acesso = key
+            document = self.consultar_situacao(document, usuario=usuario)
+            if document.status == DocumentoFiscal.Status.AUTORIZADA:
+                return document, False
+            if self._needs_consultation(document):
+                raise FiscalConflictError(
+                    "A consulta à SEFAZ ainda não confirmou a situação do documento. O reenvio foi bloqueado; consulte novamente mais tarde."
+                )
         with transaction.atomic():
             document = DocumentoFiscal.all_objects.select_for_update().get(pk=document.pk)
             if document.status not in {
@@ -193,10 +229,13 @@ class FiscalService:
                 referencia=document.referencia,
             )
             payload = builder.build()
+            candidate_key = access_key_from_payload(config, payload)
             old_status = document.status
             document.status = DocumentoFiscal.Status.PROCESSANDO
             document.codigo_status = ""
             document.mensagem_sefaz = ""
+            if candidate_key:
+                document.chave_acesso = candidate_key
             if getattr(usuario, "is_authenticated", False):
                 document.solicitada_por = usuario
             document.save(
@@ -204,6 +243,7 @@ class FiscalService:
                     "status",
                     "codigo_status",
                     "mensagem_sefaz",
+                    "chave_acesso",
                     "solicitada_por",
                     "updated_at",
                 ]
@@ -228,6 +268,11 @@ class FiscalService:
             response = self._client_for(config).emitir(payload)
         except GeranetAPIError as exc:
             self._finish_error(document, attempt, exc, mark_document_error=True)
+            document.refresh_from_db()
+            if self._needs_consultation(document):
+                document = self._consult_after_emission(document, config=config, usuario=usuario)
+                if document.status == DocumentoFiscal.Status.AUTORIZADA:
+                    return document, False
             raise
         document = self._apply_response(
             document,
@@ -236,10 +281,158 @@ class FiscalService:
             cancellation=False,
         )
         self._finish_success(attempt, response)
+        if self._needs_consultation(document):
+            document = self._consult_after_emission(document, config=config, usuario=usuario)
         return document, False
 
-    def sincronizar(self, document):
-        raise FiscalConflictError("A Geranet responde de forma síncrona; o documento já está atualizado.")
+    @classmethod
+    def _needs_consultation(cls, document):
+        if document.status in {
+            DocumentoFiscal.Status.AUTORIZADA,
+            DocumentoFiscal.Status.CANCELADA,
+            DocumentoFiscal.Status.INUTILIZADA,
+        }:
+            return False
+        return (
+            document.status in {DocumentoFiscal.Status.INDEFINIDO, DocumentoFiscal.Status.ERRO}
+            or document.codigo_status == "100"
+            or cls._is_ambiguous_message(document.mensagem_sefaz)
+        )
+
+    def _consult_after_emission(self, document, *, config, usuario=None):
+        if not document.chave_acesso:
+            return document
+        try:
+            return self.consultar_situacao(document, usuario=usuario, config=config)
+        except Exception as exc:
+            logger.warning(
+                "Consulta automática da SEFAZ não concluiu: documento=%s erro=%s",
+                document.pk,
+                sanitize_text(exc, max_length=200),
+            )
+            document.refresh_from_db()
+            return document
+
+    @staticmethod
+    def _parse_authorization_time(value):
+        value = str(value or "").strip()
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if timezone.is_naive(parsed):
+            parsed = timezone.make_aware(parsed)
+        return parsed
+
+    def consultar_situacao(self, document, *, usuario=None, config=None):
+        config = config or ConfiguracaoFiscal.atual()
+        if document.ambiente != config.ambiente:
+            raise FiscalConflictError(
+                "O documento pertence a outro ambiente fiscal. Altere a configuração para o ambiente original antes de consultar."
+            )
+        key = str(document.chave_acesso or "").strip()
+        if not key and document.xml_conteudo:
+            key = access_key_from_xml(bytes(document.xml_conteudo))
+        if not key:
+            raise FiscalConflictError(
+                "Não há chave de acesso salva para consultar este documento."
+            )
+        payload = NFeConsultaPayloadBuilder(config).build(key)
+        client = self._client_for(config)
+        consultar = getattr(client, "consultar", None)
+        if not callable(consultar):
+            raise FiscalConflictError("O cliente fiscal não oferece consulta por chave de acesso.")
+        attempt = TentativaFiscal.objects.create(
+            documento=document,
+            operacao=TentativaFiscal.Operacao.SINCRONIZACAO,
+        )
+        try:
+            response = consultar(payload)
+        except GeranetAPIError as exc:
+            self._finish_error(document, attempt, exc, mark_document_error=False)
+            raise
+
+        data = response.data
+        returned_xml = decode_hex_xml(data.get("xmlRetorno"))
+        details = authorization_details(returned_xml)
+        response_key = str(data.get("chave") or details.get("chave") or "").strip()
+        protocol = str(data.get("protocolo") or details.get("protocolo") or "").strip()
+        code = str(data.get("cstat") or details.get("codigo_status") or "").strip()
+        message = sanitize_text(data.get("mensagem") or details.get("mensagem") or "Consulta concluída.", max_length=500)
+        remote_succeeded = str(data.get("situacao", "")).lower() == "sucesso"
+        authorized = (
+            remote_succeeded
+            and code == "100"
+            and response_key == key
+            and protocol.isdigit()
+            and len(protocol) == 15
+        )
+        now = timezone.now()
+        TentativaFiscal.objects.filter(pk=attempt.pk).update(
+            resultado=(TentativaFiscal.Resultado.SUCESSO if response.status_code < 500 else TentativaFiscal.Resultado.ERRO),
+            http_status=response.status_code,
+            status_remoto=sanitize_text(data.get("situacao", ""), max_length=30),
+            codigo_erro="" if authorized else sanitize_text(code or "consulta_sem_confirmacao", max_length=50),
+            mensagem=message,
+            finalizada_em=now,
+        )
+
+        with transaction.atomic():
+            locked = DocumentoFiscal.all_objects.select_for_update().get(pk=document.pk)
+            old_status = locked.status
+            locked.ultima_sincronizacao_em = now
+            if not locked.chave_acesso:
+                locked.chave_acesso = key
+            if authorized:
+                full_xml = authorized_xml_from_response(
+                    data.get("xml"), data.get("xmlRetorno"),
+                    bytes(locked.xml_conteudo) if locked.xml_conteudo else b"", key,
+                )
+                locked.status = DocumentoFiscal.Status.AUTORIZADA
+                locked.chave_acesso = key
+                locked.protocolo = protocol
+                locked.codigo_status = "100"
+                locked.mensagem_sefaz = message
+                locked.autorizada_em = (
+                    self._parse_authorization_time(
+                        data.get("dataAutorizacao") or data.get("dhRecbto") or details.get("data_autorizacao")
+                    )
+                    or locked.autorizada_em
+                )
+                if full_xml:
+                    locked.xml_conteudo = full_xml
+                locked.save(update_fields=[
+                    "status", "chave_acesso", "protocolo", "codigo_status", "mensagem_sefaz",
+                    "autorizada_em", "ultima_sincronizacao_em", "xml_conteudo", "updated_at",
+                ])
+            elif code == "217":
+                locked.status = DocumentoFiscal.Status.REJEITADA
+                locked.codigo_status = code
+                locked.mensagem_sefaz = message
+                locked.protocolo = ""
+                locked.save(update_fields=[
+                    "status", "codigo_status", "mensagem_sefaz", "protocolo",
+                    "chave_acesso", "ultima_sincronizacao_em", "updated_at",
+                ])
+            else:
+                locked.save(update_fields=["chave_acesso", "ultima_sincronizacao_em", "updated_at"])
+            if old_status != locked.status:
+                description = (
+                    "Autorização confirmada pela consulta à SEFAZ."
+                    if locked.status == DocumentoFiscal.Status.AUTORIZADA
+                    else "Consulta à SEFAZ não localizou o documento."
+                )
+                EventoFiscal.objects.create(
+                    documento=locked, tipo=EventoFiscal.Tipo.STATUS_ALTERADO,
+                    status_anterior=old_status, status_novo=locked.status,
+                    descricao=description,
+                )
+            return locked
+
+    def sincronizar(self, document, *, usuario=None):
+        return self.consultar_situacao(document, usuario=usuario)
 
     @staticmethod
     def cancellation_state(document, config=None):
@@ -385,10 +578,8 @@ class FiscalService:
             # A resposta da SEFAZ determina se a numeração pode ser inutilizada.
             and (
                 document.status != DocumentoFiscal.Status.REJEITADA
-                or (not allow_uncertain_rejection and (
-                    self._is_ambiguous_message(document.mensagem_sefaz)
-                    or document.codigo_status == "100"
-                ))
+                or document.codigo_status == "100"
+                or (not allow_uncertain_rejection and self._is_ambiguous_message(document.mensagem_sefaz))
             )
         )
         if unresolved_numbers:
@@ -470,7 +661,42 @@ class FiscalService:
         record.save()
         if successful:
             self.aplicar_inutilizacao(record)
+        elif record.codigo_status == "241":
+            self._mark_used_numbers_uncertain(record)
         return record
+
+    @staticmethod
+    def _mark_used_numbers_uncertain(record):
+        with transaction.atomic():
+            documents = DocumentoFiscal.all_objects.select_for_update().filter(
+                tipo=record.tipo, ambiente=record.ambiente, serie=record.serie,
+                created_at__year=record.ano,
+            ).exclude(status__in=[
+                DocumentoFiscal.Status.AUTORIZADA,
+                DocumentoFiscal.Status.CANCELADA,
+                DocumentoFiscal.Status.INUTILIZADA,
+            ])
+            for document in documents:
+                if not str(document.numero).isdigit() or not (
+                    record.numero_inicial <= int(document.numero) <= record.numero_final
+                ):
+                    continue
+                old_status = document.status
+                document.status = DocumentoFiscal.Status.INDEFINIDO
+                document.codigo_status = "241"
+                document.mensagem_sefaz = (
+                    "A SEFAZ informou que a numeração já foi utilizada. "
+                    "Consulte a chave de acesso antes de qualquer novo envio."
+                )
+                document.save(update_fields=[
+                    "status", "codigo_status", "mensagem_sefaz", "updated_at",
+                ])
+                if old_status != document.status:
+                    EventoFiscal.objects.create(
+                        documento=document, tipo=EventoFiscal.Tipo.STATUS_ALTERADO,
+                        status_anterior=old_status, status_novo=document.status,
+                        descricao="SEFAZ informou que a numeração já foi utilizada; consulta fiscal necessária.",
+                    )
 
     @staticmethod
     def aplicar_inutilizacao(record):
@@ -591,6 +817,11 @@ class FiscalService:
     def baixar_xml(self, document):
         if not document.xml_conteudo:
             raise FiscalConflictError("O XML ainda não está disponível.")
+        if (
+            document.status == DocumentoFiscal.Status.AUTORIZADA
+            and not is_processed_authorized_xml(bytes(document.xml_conteudo))
+        ):
+            raise FiscalConflictError("O XML autorizado completo ainda não foi recuperado da SEFAZ.")
         return FiscalBinaryResponse(bytes(document.xml_conteudo), "application/xml")
 
     def baixar_pdf(self, document):
@@ -623,13 +854,17 @@ class FiscalService:
             new_status = DocumentoFiscal.Status.INDEFINIDO
         else:
             new_status = DocumentoFiscal.Status.REJEITADA
-        xml, pdf = self._decode_hex(data.get("xml"), "XML"), self._decode_hex(data.get("pdf"), "PDF")
+        xml_value = data.get("xml") or data.get("xmlTentativa")
+        xml, pdf = self._decode_hex(xml_value, "XML"), self._decode_hex(data.get("pdf"), "PDF")
+        response_key = self._safe(data.get("chave"), 44)
+        if not response_key and xml:
+            response_key = access_key_from_xml(xml)
         now = timezone.now()
         with transaction.atomic():
             locked = DocumentoFiscal.all_objects.select_for_update().get(pk=document.pk)
             old_status = locked.status
             locked.status = new_status
-            locked.chave_acesso = self._safe(data.get("chave"), 44) or locked.chave_acesso
+            locked.chave_acesso = response_key or locked.chave_acesso
             locked.protocolo = self._safe(data.get("protocolo"), 50) or locked.protocolo
             locked.numero = self._safe(data.get("numero"), 20) or locked.numero
             locked.codigo_status = self._safe(data.get("cstat"), 20)
