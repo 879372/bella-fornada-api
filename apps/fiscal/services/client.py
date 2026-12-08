@@ -103,6 +103,9 @@ class GeranetClient:
     def emitir(self, payload):
         return self._post("nfe/emitir", payload)
 
+    def consultar(self, payload):
+        return self._post("nfe/consultar", payload)
+
     def cancelar(self, payload):
         return self._post("nfe/cancelar", payload)
 
