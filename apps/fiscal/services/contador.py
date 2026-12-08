@@ -18,6 +18,7 @@ from apps.fiscal.models import ConfiguracaoFiscal, DocumentoFiscal, Inutilizacao
 from .fiscal import FiscalService
 from .filters import filter_period
 from .errors import FiscalConfigurationError, FiscalError, FiscalValidationError
+from .relatorio import gerar_relatorio_xmls_pdf
 from .xml import is_processed_authorized_xml
 
 logger = logging.getLogger(__name__)
@@ -83,15 +84,19 @@ def verificar_e_regularizar(config, inicio, fim, usuario=None):
     return len(candidates)
 
 
-def compactar_xmls(config, inicio, fim):
+def compactar_xmls(config, inicio, fim, *, incluir_dados_relatorio=False):
     tz = timezone.get_current_timezone()
     documents = DocumentoFiscal.objects.filter(
         ambiente=config.ambiente,
         status__in=[DocumentoFiscal.Status.AUTORIZADA, DocumentoFiscal.Status.CANCELADA],
         created_at__gte=timezone.make_aware(datetime.combine(inicio, time.min), tz),
         created_at__lte=timezone.make_aware(datetime.combine(fim, time.max), tz),
-    ).only('id', 'id_externo', 'tipo', 'serie', 'numero', 'xml_conteudo').order_by('created_at', 'id')
+    ).only(
+        'id', 'id_externo', 'tipo', 'serie', 'numero', 'chave_acesso',
+        'valor_total', 'xml_conteudo',
+    ).order_by('created_at', 'id')
     count = missing = 0
+    documentos_relatorio = []
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for document in documents.iterator(chunk_size=100):
@@ -106,6 +111,13 @@ def compactar_xmls(config, inicio, fim):
             entry = zipfile.ZipInfo(f'notas/{name}-{document.id_externo}.xml', (1980, 1, 1, 0, 0, 0))
             archive.writestr(entry, bytes(document.xml_conteudo), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
             count += 1
+            if document.tipo in {DocumentoFiscal.Tipo.NFCE, DocumentoFiscal.Tipo.NFE}:
+                documentos_relatorio.append({
+                    'numero': document.numero,
+                    'serie': document.serie,
+                    'chave_acesso': document.chave_acesso,
+                    'valor_total': document.valor_total,
+                })
             if output.tell() > MAX_ZIP_BYTES:
                 raise FiscalValidationError('O ZIP excede 20 MB. Selecione um período menor para enviar.')
         # Inclua protocolos correspondentes às notas do período, mesmo quando
@@ -142,6 +154,8 @@ def compactar_xmls(config, inicio, fim):
     content = output.getvalue()
     if len(content) > MAX_ZIP_BYTES:
         raise FiscalValidationError('O ZIP excede 20 MB. Selecione um período menor para enviar.')
+    if incluir_dados_relatorio:
+        return content, count, documentos_relatorio
     return content, count
 
 
@@ -156,16 +170,25 @@ def enviar_xmls_contador(*, data_inicio, data_fim, email='', usuario=None):
     if not settings.RESEND_API_KEY:
         raise FiscalConfigurationError('O envio por e-mail ainda não foi configurado no servidor (Resend).')
     verificar_e_regularizar(config, data_inicio, data_fim, usuario)
-    content, count = compactar_xmls(config, data_inicio, data_fim)
+    content, count, documentos_relatorio = compactar_xmls(
+        config, data_inicio, data_fim, incluir_dados_relatorio=True,
+    )
     filename = f'xmls-fiscais-{data_inicio.isoformat()}-a-{data_fim.isoformat()}-{config.ambiente}.zip'
+    relatorio_pdf, total_notas = gerar_relatorio_xmls_pdf(
+        documentos_relatorio, config, data_inicio, data_fim,
+    )
+    relatorio_filename = f'relatorio-xmls-fiscais-{data_inicio.isoformat()}-a-{data_fim.isoformat()}.pdf'
     company = (config.nome_fantasia or config.razao_social or 'Bella Fornada').replace('\r', ' ').replace('\n', ' ')
     period = f'{data_inicio:%d/%m/%Y} a {data_fim:%d/%m/%Y}'
     payload = {
         'from': formataddr((company, config.email_remetente)),
         'to': [recipient],
         'subject': f'XMLs fiscais - {company} - {period}',
-        'text': f'Seguem em anexo {count} XML(s) de NF-e e NFC-e autorizadas ou canceladas e protocolos de inutilização de {company}.\nPeríodo de emissão: {period}.\nAmbiente: {config.ambiente}.\nOs arquivos estão compactados em ZIP.',
-        'attachments': [{'filename': filename, 'content': base64.b64encode(content).decode('ascii'), 'content_type': 'application/zip'}],
+        'text': f'Seguem em anexo o pacote ZIP com {count} XML(s) fiscais e o relatório PDF com número, série, chave de acesso, valor, quantidade e total das notas de {company}.\nPeríodo de emissão: {period}.\nAmbiente: {config.ambiente}.',
+        'attachments': [
+            {'filename': filename, 'content': base64.b64encode(content).decode('ascii'), 'content_type': 'application/zip'},
+            {'filename': relatorio_filename, 'content': base64.b64encode(relatorio_pdf).decode('ascii'), 'content_type': 'application/pdf'},
+        ],
     }
     fingerprint = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
     try:
@@ -190,5 +213,10 @@ def enviar_xmls_contador(*, data_inicio, data_fim, email='', usuario=None):
             raise ValueError('Resposta sem identificador')
     except (ValueError, KeyError, TypeError):
         raise FiscalError('O serviço retornou uma confirmação inválida. Tente novamente.', http_status=502)
-    logger.info('Envio de XMLs aceito pelo Resend: usuario=%s quantidade=%s id=%s', getattr(usuario, 'pk', None), count, message_id)
-    return {'email': recipient, 'quantidade': count, 'arquivo': filename, 'resend_id': message_id, 'ambiente': config.ambiente}
+    logger.info('Envio de XMLs e relatório aceitos pelo Resend: usuario=%s quantidade=%s id=%s', getattr(usuario, 'pk', None), count, message_id)
+    return {
+        'email': recipient, 'quantidade': count, 'arquivo': filename,
+        'relatorio': relatorio_filename, 'quantidade_notas': len(documentos_relatorio),
+        'total_notas': str(total_notas), 'resend_id': message_id,
+        'ambiente': config.ambiente,
+    }
