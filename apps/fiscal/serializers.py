@@ -15,6 +15,7 @@ from .models import (
     TentativaFiscal,
 )
 from .services.fiscal import FiscalService
+from .services.xml import is_processed_authorized_xml
 
 
 class TentativaFiscalSerializer(serializers.ModelSerializer):
@@ -203,7 +204,12 @@ class DocumentoFiscalSerializer(serializers.ModelSerializer):
         return TentativaFiscalSerializer(attempts[0]).data
 
     def get_pode_baixar_xml(self, obj):
-        return bool(obj.xml_conteudo)
+        if not obj.xml_conteudo:
+            return False
+        return (
+            obj.status != DocumentoFiscal.Status.AUTORIZADA
+            or is_processed_authorized_xml(bytes(obj.xml_conteudo))
+        )
 
     def get_pode_baixar_pdf(self, obj):
         return bool(obj.pdf_conteudo)
