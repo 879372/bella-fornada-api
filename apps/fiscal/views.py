@@ -182,7 +182,7 @@ class DocumentoFiscalViewSet(viewsets.ReadOnlyModelViewSet):
             result = enviar_xmls_contador(**serializer.validated_data, usuario=request.user)
         except FiscalError as exc:
             return _fiscal_error_response(exc)
-        return Response({**result, 'detail': 'Envio do ZIP aceito pelo serviço de e-mail.'})
+        return Response({**result, 'detail': 'Envio do ZIP e do relatório PDF aceito pelo serviço de e-mail.'})
 
     @action(detail=False, methods=["get"], url_path="totalizadores")
     def totalizadores(self, request):
