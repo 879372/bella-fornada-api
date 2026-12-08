@@ -1,7 +1,10 @@
+import base64
 import io
 from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal
+from functools import lru_cache
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 from django.utils import timezone
@@ -10,6 +13,7 @@ from reportlab.lib.enums import TA_LEFT, TA_RIGHT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
@@ -49,6 +53,15 @@ def _fit_text(canvas, value, x, y, width, font="Helvetica", size=7.5):
     while value and canvas.stringWidth(value, font, size) > width:
         value = value[:-2] + "…"
     canvas.drawString(x, y, value)
+
+
+@lru_cache(maxsize=1)
+def _logo_reader():
+    asset = Path(__file__).resolve().parent.parent / "assets" / "bella-fornada-logo.png.b64"
+    try:
+        return ImageReader(io.BytesIO(base64.b64decode(asset.read_bytes())))
+    except (OSError, ValueError):
+        return None
 
 
 def _header_lines(configuracao):
@@ -290,11 +303,18 @@ def gerar_relatorio_xmls_pdf(documentos, configuracao, inicio, fim):
         right = page_width - right_margin
         header_top = page_height - 11 * mm
         badge_size = 17 * mm
-        canvas.setFillColor(COCOA)
-        canvas.roundRect(left, header_top - badge_size, badge_size, badge_size, 2 * mm, fill=1, stroke=0)
-        canvas.setFillColor(colors.white)
-        canvas.setFont("Helvetica-Bold", 11)
-        canvas.drawCentredString(left + badge_size / 2, header_top - 10.5 * mm, "BF")
+        logo = _logo_reader()
+        if logo:
+            canvas.drawImage(
+                logo, left, header_top - badge_size, badge_size, badge_size,
+                preserveAspectRatio=True, anchor="c", mask="auto",
+            )
+        else:
+            canvas.setFillColor(COCOA)
+            canvas.roundRect(left, header_top - badge_size, badge_size, badge_size, 2 * mm, fill=1, stroke=0)
+            canvas.setFillColor(colors.white)
+            canvas.setFont("Helvetica-Bold", 11)
+            canvas.drawCentredString(left + badge_size / 2, header_top - 10.5 * mm, "BF")
         text_x = left + badge_size + 5 * mm
         text_width = right - text_x
         canvas.setFillColor(COCOA)
