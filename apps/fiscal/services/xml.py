@@ -125,7 +125,7 @@ def authorized_xml_from_response(xml_value, xml_retorno_value, source_xml, expec
 
     signature_info = find_first(note, "SignedInfo")
     signed_digest = find_first(signature_info, "DigestValue") if signature_info is not None else None
-    if not signed_digest or not details.get("digest") or (signed_digest.text or "").strip() != details["digest"]:
+    if signed_digest is None or not details.get("digest") or (signed_digest.text or "").strip() != details["digest"]:
         return b""
 
     namespace = f"{{{NFE_NAMESPACE}}}"
