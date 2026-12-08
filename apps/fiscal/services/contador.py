@@ -122,9 +122,17 @@ def compactar_xmls(config, inicio, fim, *, incluir_dados_relatorio=False):
                         http_status=409,
                     )
                 documentos_relatorio.append({
+                    'tipo': document.tipo,
+                    'status': (
+                        'TRANSMITIDO'
+                        if document.status == DocumentoFiscal.Status.AUTORIZADA
+                        else 'CANCELADO'
+                    ),
                     'numero': document.numero,
                     'serie': document.serie,
+                    'data_emissao': timezone.localtime(document.created_at).date(),
                     'chave_acesso': access_key,
+                    'protocolo': document.protocolo,
                     'valor_total': document.valor_total,
                 })
             if output.tell() > MAX_ZIP_BYTES:
@@ -146,6 +154,16 @@ def compactar_xmls(config, inicio, fim, *, incluir_dados_relatorio=False):
             if (not record or not FiscalService.inutilizacao_confirmada(record) or not record.xml_conteudo
                     or (record.codigo_status == '256' and not record.protocolo)):
                 raise FiscalError('Há numeração inutilizada sem protocolo XML disponível. Regularize antes de enviar.', http_status=409)
+            documentos_relatorio.append({
+                'tipo': doc.tipo,
+                'status': 'INUTILIZADO',
+                'numero': doc.numero,
+                'serie': doc.serie,
+                'data_emissao': timezone.localtime(doc.created_at).date(),
+                'chave_acesso': 'CHAVE NÃO GERADA',
+                'protocolo': record.protocolo,
+                'valor_total': doc.valor_total,
+            })
             if record.pk not in records:
                 entry = zipfile.ZipInfo(f'inutilizacoes/{record.tipo}-{record.serie}-{record.ano}-{record.numero_inicial}-{record.numero_final}-{record.id_externo}.xml', (1980, 1, 1, 0, 0, 0))
                 archive.writestr(entry, bytes(record.xml_conteudo), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
