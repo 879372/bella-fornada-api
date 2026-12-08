@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_LEFT
-from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
@@ -26,7 +26,7 @@ def _brl(value):
 def gerar_relatorio_xmls_pdf(documentos, configuracao, inicio, fim):
     """Gera o relatório de notas fiscais que acompanham o pacote XML do contador."""
     output = io.BytesIO()
-    page_width, _page_height = landscape(A4)
+    page_width, _page_height = A4
     styles = getSampleStyleSheet()
     styles.add(ParagraphStyle(
         name="ReportBrand", parent=styles["Normal"], fontName="Helvetica-Bold",
@@ -42,7 +42,7 @@ def gerar_relatorio_xmls_pdf(documentos, configuracao, inicio, fim):
     ))
     styles.add(ParagraphStyle(
         name="ReportKey", parent=styles["Normal"], fontName="Courier",
-        fontSize=7.5, leading=10, textColor=INK,
+        fontSize=6.5, leading=9, textColor=INK,
     ))
     styles.add(ParagraphStyle(
         name="ReportSummaryLabel", parent=styles["Normal"], fontSize=8,
@@ -64,7 +64,7 @@ def gerar_relatorio_xmls_pdf(documentos, configuracao, inicio, fim):
         cnpj = f"{cnpj[:2]}.{cnpj[2:5]}.{cnpj[5:8]}/{cnpj[8:12]}-{cnpj[12:]}"
 
     doc = SimpleDocTemplate(
-        output, pagesize=landscape(A4),
+        output, pagesize=A4,
         leftMargin=18 * mm, rightMargin=18 * mm,
         topMargin=15 * mm, bottomMargin=18 * mm,
         title=f"Relatório de XMLs fiscais - {company}",
@@ -101,7 +101,7 @@ def gerar_relatorio_xmls_pdf(documentos, configuracao, inicio, fim):
             _brl(value),
         ])
 
-    table_widths = [58, 50, 498, 122]
+    table_widths = [57, 45, 285, 94]
     table = Table(rows, colWidths=table_widths, repeatRows=1, hAlign="LEFT")
     table_style = [
         ("BACKGROUND", (0, 0), (-1, 0), COCOA),
