@@ -18,12 +18,37 @@ from apps.fiscal.models import ConfiguracaoFiscal, DocumentoFiscal, Inutilizacao
 from .fiscal import FiscalService
 from .filters import filter_period
 from .errors import FiscalConfigurationError, FiscalError, FiscalValidationError
+from .xml import is_processed_authorized_xml
 
 logger = logging.getLogger(__name__)
 MAX_ZIP_BYTES = 20 * 1024 * 1024
 
 
 def verificar_e_regularizar(config, inicio, fim, usuario=None):
+    service = FiscalService()
+    uncertain = filter_period(
+        DocumentoFiscal.objects.filter(ambiente=config.ambiente),
+        {'data_inicio': inicio.isoformat(), 'data_fim': fim.isoformat()}, 'created_at',
+    ).exclude(status__in=[
+        DocumentoFiscal.Status.AUTORIZADA, DocumentoFiscal.Status.CANCELADA,
+        DocumentoFiscal.Status.INUTILIZADA,
+    ]).order_by('created_at', 'pk')
+    consulted_ids = set()
+    for doc in uncertain:
+        if service._needs_consultation(doc):
+            service.consultar_situacao(doc, usuario=usuario, config=config)
+            consulted_ids.add(doc.pk)
+    authorized_without_full_xml = filter_period(
+        DocumentoFiscal.objects.filter(
+            ambiente=config.ambiente,
+            status=DocumentoFiscal.Status.AUTORIZADA,
+        ),
+        {'data_inicio': inicio.isoformat(), 'data_fim': fim.isoformat()}, 'created_at',
+    ).exclude(pk__in=consulted_ids).only('id', 'xml_conteudo', 'chave_acesso', 'ambiente')
+    for doc in authorized_without_full_xml:
+        if not doc.xml_conteudo or not is_processed_authorized_xml(bytes(doc.xml_conteudo)):
+            service.consultar_situacao(doc, usuario=usuario, config=config)
+
     documents = filter_period(
         DocumentoFiscal.objects.filter(ambiente=config.ambiente),
         {'data_inicio': inicio.isoformat(), 'data_fim': fim.isoformat()}, 'created_at',
@@ -41,7 +66,6 @@ def verificar_e_regularizar(config, inicio, fim, usuario=None):
             'Consulte ou reprocese esses documentos antes de enviar. Nenhuma numeração foi inutilizada nesta verificação.',
             http_status=409,
         )
-    service = FiscalService()
     for doc in candidates:
         # Cada resultado confirmado fica salvo, mesmo se o próximo falhar.
         record = service.inutilizar_numeracao(
@@ -71,7 +95,10 @@ def compactar_xmls(config, inicio, fim):
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for document in documents.iterator(chunk_size=100):
-            if not document.xml_conteudo:
+            if not document.xml_conteudo or (
+                document.status == DocumentoFiscal.Status.AUTORIZADA
+                and not is_processed_authorized_xml(bytes(document.xml_conteudo))
+            ):
                 missing += 1
                 continue
             name = re.sub(r'[^A-Za-z0-9_-]', '', f'{document.tipo}-{document.serie}-{document.numero}')
@@ -106,7 +133,10 @@ def compactar_xmls(config, inicio, fim):
                 if output.tell() > MAX_ZIP_BYTES:
                     raise FiscalValidationError('O ZIP excede 20 MB. Selecione um período menor para enviar.')
     if missing:
-        raise FiscalError(f'Há {missing} nota(s) do período sem XML disponível. Regularize esses documentos antes do envio.', http_status=409)
+        raise FiscalError(
+            f'Há {missing} nota(s) do período sem XML autorizado completo. Consulte a SEFAZ e recupere o XML antes do envio.',
+            http_status=409,
+        )
     if not count:
         raise FiscalValidationError('Nenhuma nota ou inutilização com XML foi encontrada no período e ambiente selecionados.')
     content = output.getvalue()
