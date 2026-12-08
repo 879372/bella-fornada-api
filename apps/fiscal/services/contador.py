@@ -159,6 +159,73 @@ def compactar_xmls(config, inicio, fim, *, incluir_dados_relatorio=False):
     return content, count
 
 
+def _validar_documentos_exportaveis(config, inicio, fim):
+    unresolved = filter_period(
+        DocumentoFiscal.objects.filter(ambiente=config.ambiente),
+        {'data_inicio': inicio.isoformat(), 'data_fim': fim.isoformat()}, 'created_at',
+    ).exclude(status__in=[
+        DocumentoFiscal.Status.AUTORIZADA,
+        DocumentoFiscal.Status.CANCELADA,
+        DocumentoFiscal.Status.INUTILIZADA,
+    ]).order_by('created_at', 'pk')
+    blocked = list(unresolved[:10])
+    if blocked:
+        numbers = ', '.join(
+            f'{doc.tipo} série {doc.serie or "—"} nº {doc.numero or "—"}'
+            for doc in blocked
+        )
+        total = unresolved.count()
+        raise FiscalError(
+            f'Baixa bloqueada: há {total} documento(s) sem situação fiscal confirmada: {numbers}. '
+            'Consulte ou regularize esses documentos antes de baixar os arquivos.',
+            http_status=409,
+        )
+
+
+def preparar_arquivos_xml_contador(*, data_inicio, data_fim, usuario=None, regularizar=False):
+    config = ConfiguracaoFiscal.atual()
+    if regularizar:
+        verificar_e_regularizar(config, data_inicio, data_fim, usuario)
+    else:
+        _validar_documentos_exportaveis(config, data_inicio, data_fim)
+    xml_zip, count, documentos_relatorio = compactar_xmls(
+        config, data_inicio, data_fim, incluir_dados_relatorio=True,
+    )
+    relatorio_pdf, total_notas = gerar_relatorio_xmls_pdf(
+        documentos_relatorio, config, data_inicio, data_fim,
+    )
+    xml_filename = f'xmls-fiscais-{data_inicio.isoformat()}-a-{data_fim.isoformat()}-{config.ambiente}.zip'
+    relatorio_filename = f'relatorio-xmls-fiscais-{data_inicio.isoformat()}-a-{data_fim.isoformat()}.pdf'
+    return {
+        'config': config,
+        'xml_zip': xml_zip,
+        'xml_filename': xml_filename,
+        'relatorio_pdf': relatorio_pdf,
+        'relatorio_filename': relatorio_filename,
+        'count': count,
+        'quantidade_notas': len(documentos_relatorio),
+        'total_notas': total_notas,
+    }
+
+
+def baixar_arquivos_xmls_contador(*, data_inicio, data_fim, usuario=None):
+    files = preparar_arquivos_xml_contador(
+        data_inicio=data_inicio, data_fim=data_fim, usuario=usuario,
+    )
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as package:
+        with zipfile.ZipFile(io.BytesIO(files['xml_zip']), 'r') as xml_archive:
+            for entry in xml_archive.infolist():
+                package.writestr(entry, xml_archive.read(entry.filename))
+        package.writestr(files['relatorio_filename'], files['relatorio_pdf'])
+    if output.tell() > MAX_ZIP_BYTES:
+        raise FiscalValidationError('O pacote com relatório excede 20 MB. Selecione um período menor para baixar.')
+    return (
+        output.getvalue(),
+        f'arquivos-fiscais-{data_inicio.isoformat()}-a-{data_fim.isoformat()}-{files["config"].ambiente}.zip',
+    )
+
+
 def enviar_xmls_contador(*, data_inicio, data_fim, email='', usuario=None):
     config = ConfiguracaoFiscal.atual()
     recipient = (email or config.email_contador).strip()
@@ -169,15 +236,14 @@ def enviar_xmls_contador(*, data_inicio, data_fim, email='', usuario=None):
         raise FiscalValidationError('Informe um e-mail válido para o contador e um remetente válido na configuração fiscal.')
     if not settings.RESEND_API_KEY:
         raise FiscalConfigurationError('O envio por e-mail ainda não foi configurado no servidor (Resend).')
-    verificar_e_regularizar(config, data_inicio, data_fim, usuario)
-    content, count, documentos_relatorio = compactar_xmls(
-        config, data_inicio, data_fim, incluir_dados_relatorio=True,
+    files = preparar_arquivos_xml_contador(
+        data_inicio=data_inicio, data_fim=data_fim, usuario=usuario, regularizar=True,
     )
-    filename = f'xmls-fiscais-{data_inicio.isoformat()}-a-{data_fim.isoformat()}-{config.ambiente}.zip'
-    relatorio_pdf, total_notas = gerar_relatorio_xmls_pdf(
-        documentos_relatorio, config, data_inicio, data_fim,
-    )
-    relatorio_filename = f'relatorio-xmls-fiscais-{data_inicio.isoformat()}-a-{data_fim.isoformat()}.pdf'
+    count = files['count']
+    documentos_relatorio_count = files['quantidade_notas']
+    filename = files['xml_filename']
+    relatorio_pdf = files['relatorio_pdf']
+    relatorio_filename = files['relatorio_filename']
     company = (config.nome_fantasia or config.razao_social or 'Bella Fornada').replace('\r', ' ').replace('\n', ' ')
     period = f'{data_inicio:%d/%m/%Y} a {data_fim:%d/%m/%Y}'
     payload = {
@@ -186,7 +252,7 @@ def enviar_xmls_contador(*, data_inicio, data_fim, email='', usuario=None):
         'subject': f'XMLs fiscais - {company} - {period}',
         'text': f'Seguem em anexo o pacote ZIP com {count} XML(s) fiscais e o relatório PDF com número, série, chave de acesso, valor, quantidade e total das notas de {company}.\nPeríodo de emissão: {period}.\nAmbiente: {config.ambiente}.',
         'attachments': [
-            {'filename': filename, 'content': base64.b64encode(content).decode('ascii'), 'content_type': 'application/zip'},
+            {'filename': filename, 'content': base64.b64encode(files['xml_zip']).decode('ascii'), 'content_type': 'application/zip'},
             {'filename': relatorio_filename, 'content': base64.b64encode(relatorio_pdf).decode('ascii'), 'content_type': 'application/pdf'},
         ],
     }
@@ -216,7 +282,7 @@ def enviar_xmls_contador(*, data_inicio, data_fim, email='', usuario=None):
     logger.info('Envio de XMLs e relatório aceitos pelo Resend: usuario=%s quantidade=%s id=%s', getattr(usuario, 'pk', None), count, message_id)
     return {
         'email': recipient, 'quantidade': count, 'arquivo': filename,
-        'relatorio': relatorio_filename, 'quantidade_notas': len(documentos_relatorio),
-        'total_notas': str(total_notas), 'resend_id': message_id,
+        'relatorio': relatorio_filename, 'quantidade_notas': documentos_relatorio_count,
+        'total_notas': str(files['total_notas']), 'resend_id': message_id,
         'ambiente': config.ambiente,
     }
