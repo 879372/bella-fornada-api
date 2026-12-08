@@ -28,6 +28,65 @@ def _money(value):
     return Decimal(value or 0).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
+def access_key_from_payload(config, payload):
+    """Build the access key from fields the issuer already fixed before sending."""
+    nfe = payload.get("nfe") or {}
+    company = nfe.get("empresa") or {}
+    municipality_code = only_digits(company.get("codigoMunicipio") or config.codigo_municipio)
+    cnpj = only_digits(company.get("cnpj") or config.cnpj)
+    emitted_at = str(nfe.get("dataEmissao") or "")[:10]
+    try:
+        year, month, _day = emitted_at.split("-")
+        series = int(company.get("serie") or nfe.get("serie"))
+        number = int(nfe.get("numeroNotaEmitir"))
+        numeric_code = int(nfe.get("codigoNumerico"))
+    except (AttributeError, TypeError, ValueError):
+        return ""
+    if len(municipality_code) != 7 or len(cnpj) != 14 or not (1 <= series <= 999):
+        return ""
+    if not (1 <= number <= 999999999) or not (0 <= numeric_code <= 99999999):
+        return ""
+    model = str(nfe.get("modelo") or "")
+    emission_type = str(nfe.get("tipoEmissao") or "1")
+    if model not in {"55", "65"} or not emission_type.isdigit() or len(emission_type) != 1:
+        return ""
+    base = (
+        municipality_code[:2] + year[-2:] + month + cnpj + model
+        + str(series).zfill(3) + str(number).zfill(9) + emission_type
+        + str(numeric_code).zfill(8)
+    )
+    checksum = sum(int(digit) * weight for digit, weight in zip(reversed(base), (2, 3, 4, 5, 6, 7, 8, 9) * 6))
+    remainder = checksum % 11
+    check_digit = 0 if remainder < 2 else 11 - remainder
+    return f"{base}{check_digit}"
+
+
+class NFeConsultaPayloadBuilder:
+    def __init__(self, configuracao):
+        self.config = configuracao
+
+    def build(self, chave):
+        if not self.config.api_key_encrypted or not self.config.certificado_encrypted:
+            raise FiscalConfigurationError("Configure a chave da Geranet e o certificado A1.")
+        chave = only_digits(chave)
+        if len(chave) != 44:
+            raise FiscalValidationError("O documento não possui chave de acesso válida para consulta.")
+        try:
+            raw = base64.b64decode(
+                decrypt_secret(self.config.certificado_encrypted), validate=True
+            )
+        except Exception as exc:
+            raise FiscalConfigurationError("O certificado A1 armazenado é inválido.") from exc
+        return {
+            "chave": chave,
+            "ambiente": "1" if self.config.ambiente == "producao" else "2",
+            "certificadoDigital": raw.hex(),
+            "senhaCertificadoDigital": decrypt_secret(
+                self.config.certificado_senha_encrypted
+            ),
+        }
+
+
 class VendaFiscalPayloadBuilder:
     PAYMENT_CODES = {
         "DINHEIRO": "01", "CARTAO_CREDITO": "03", "CARTAO_DEBITO": "04",
