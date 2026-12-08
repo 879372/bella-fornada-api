@@ -42,7 +42,7 @@ from .services.errors import FiscalError
 from .services.fiscal import FiscalService
 from .services.monitor import FiscalMonitorService
 from .services.filters import filter_period
-from .services.contador import enviar_xmls_contador
+from .services.contador import baixar_arquivos_xmls_contador, enviar_xmls_contador
 from .crypto import decrypt_secret
 
 
@@ -183,6 +183,23 @@ class DocumentoFiscalViewSet(viewsets.ReadOnlyModelViewSet):
         except FiscalError as exc:
             return _fiscal_error_response(exc)
         return Response({**result, 'detail': 'Envio do ZIP e do relatório PDF aceito pelo serviço de e-mail.'})
+
+    @extend_schema(request=EnviarXmlContadorSerializer, responses={(200, "application/zip"): bytes})
+    @action(detail=False, methods=['post'], url_path='baixar-arquivos-contador', permission_classes=[IsAuthenticated, IsGestaoFiscal])
+    def baixar_arquivos_contador(self, request):
+        serializer = EnviarXmlContadorSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            package, filename = baixar_arquivos_xmls_contador(
+                data_inicio=serializer.validated_data['data_inicio'],
+                data_fim=serializer.validated_data['data_fim'],
+                usuario=request.user,
+            )
+        except FiscalError as exc:
+            return _fiscal_error_response(exc)
+        response = HttpResponse(package, content_type='application/zip')
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return response
 
     @action(detail=False, methods=["get"], url_path="totalizadores")
     def totalizadores(self, request):
