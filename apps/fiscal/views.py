@@ -252,7 +252,7 @@ class DocumentoFiscalViewSet(viewsets.ReadOnlyModelViewSet):
     def sincronizar(self, request, pk=None):
         document = self.get_object()
         try:
-            document = FiscalService().sincronizar(document)
+            document = FiscalService().sincronizar(document, usuario=request.user)
         except FiscalError as exc:
             return _fiscal_error_response(exc)
         return Response(DocumentoFiscalSerializer(document).data)
