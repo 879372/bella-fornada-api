@@ -19,7 +19,7 @@ from .fiscal import FiscalService
 from .filters import filter_period
 from .errors import FiscalConfigurationError, FiscalError, FiscalValidationError
 from .relatorio import gerar_relatorio_xmls_pdf
-from .xml import is_processed_authorized_xml
+from .xml import access_key_from_xml, is_processed_authorized_xml
 
 logger = logging.getLogger(__name__)
 MAX_ZIP_BYTES = 20 * 1024 * 1024
@@ -112,10 +112,19 @@ def compactar_xmls(config, inicio, fim, *, incluir_dados_relatorio=False):
             archive.writestr(entry, bytes(document.xml_conteudo), compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
             count += 1
             if document.tipo in {DocumentoFiscal.Tipo.NFCE, DocumentoFiscal.Tipo.NFE}:
+                xml_bytes = bytes(document.xml_conteudo)
+                access_key = access_key_from_xml(xml_bytes) or str(document.chave_acesso or '').strip()
+                if not re.fullmatch(r'\d{44}', access_key):
+                    raise FiscalError(
+                        f'Não foi possível extrair a chave de acesso da {document.tipo} série '
+                        f'{document.serie or "—"} nº {document.numero or "—"} do XML armazenado. '
+                        'Recupere o XML autorizado antes de gerar o relatório.',
+                        http_status=409,
+                    )
                 documentos_relatorio.append({
                     'numero': document.numero,
                     'serie': document.serie,
-                    'chave_acesso': document.chave_acesso,
+                    'chave_acesso': access_key,
                     'valor_total': document.valor_total,
                 })
             if output.tell() > MAX_ZIP_BYTES:
